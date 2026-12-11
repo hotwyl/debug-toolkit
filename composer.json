@@ -1,0 +1,36 @@
+{
+    "name": "hotwyl/debug-toolkit",
+    "description": "Componente PHP para debugging, logs e monitoramento de aplicações.",
+    "type": "library",
+    "keywords": [
+        "php",
+        "debug",
+        "debugging",
+        "logger",
+        "log",
+        "toolkit",
+        "development"
+    ],
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "hotwyl"
+        }
+    ],
+    "require": {
+        "php": "^8.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "hotwyl\\DebugToolkit\\": "src/"
+        },
+        "files": [
+            "src/functions.php"
+        ]
+    },
+    "scripts": {
+        "test": "php tests/DebugTest.php"
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
