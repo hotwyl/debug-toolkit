@@ -1,8 +1,8 @@
 /vendor/
 /composer.lock
-/logs/*.log
-!/logs/.gitkeep
-/.phpunit.result.cache
+/.phpunit.cache/
+/.phpstan.cache/
+/.php-cs-fixer.cache
 /.idea/
 /.vscode/
 .DS_Store

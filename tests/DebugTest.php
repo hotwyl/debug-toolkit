@@ -2,185 +2,373 @@
 
 declare(strict_types=1);
 
-require __DIR__ . '/../vendor/autoload.php';
+namespace Hotwyl\DebugToolkit\Tests;
 
-use hotwyl\DebugToolkit\Debug;
+use Hotwyl\DebugToolkit\Debug;
+use Hotwyl\DebugToolkit\Sanitizer;
+use InvalidArgumentException;
+use LogicException;
+use PHPUnit\Framework\Attributes\BackupGlobals;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
-$passed = 0;
-$failed = 0;
-
-function assertTrue(bool $condition, string $message): void
+#[BackupGlobals(true)]
+final class DebugTest extends TestCase
 {
-    global $passed, $failed;
+    use RunsPhpScripts;
+    use TemporaryDirectory;
 
-    if ($condition) {
-        $passed++;
-        echo "[PASS] {$message}" . PHP_EOL;
-        return;
-    }
-
-    $failed++;
-    echo "[FAIL] {$message}" . PHP_EOL;
-}
-
-function assertSame(mixed $expected, mixed $actual, string $message): void
-{
-    assertTrue($expected === $actual, $message . ' (expected: ' . var_export($expected, true) . ', got: ' . var_export($actual, true) . ')');
-}
-
-function removeDirectory(string $dir): void
-{
-    if (!is_dir($dir)) {
-        return;
-    }
-
-    $items = scandir($dir);
-    if ($items === false) {
-        return;
-    }
-
-    foreach ($items as $item) {
-        if ($item === '.' || $item === '..') {
-            continue;
-        }
-
-        $path = $dir . DIRECTORY_SEPARATOR . $item;
-        if (is_dir($path) && !is_link($path)) {
-            removeDirectory($path);
-        } else {
-            unlink($path);
-        }
-    }
-
-    rmdir($dir);
-}
-
-$tempLogDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'debug-toolkit-test-' . bin2hex(random_bytes(6));
-
-try {
-    // 1. Modo produção (fail-safe por padrão)
-    Debug::reset();
-    Debug::init(false, $tempLogDir);
-
-    assertSame(false, Debug::isEnabled(), 'Debug deve estar desabilitado em produção');
-    assertSame('0', ini_get('display_errors'), 'display_errors deve ser 0 em produção');
-    assertSame(0, error_reporting(), 'error_reporting deve ser 0 em produção');
-    assertSame([], getDebugInfo(), 'getDebugInfo() deve retornar array vazio em produção');
-    assertSame([], request_info(), 'request_info() deve retornar array vazio em produção');
-
-    ob_start();
-    debug('nao deve aparecer', true, false);
-    debug_dump('nao deve aparecer');
-    $prodOutput = (string) ob_get_clean();
-    assertSame('', $prodOutput, 'debug() e debug_dump() não devem produzir saída em produção');
-
-    // 2. Modo desenvolvimento + constante DEBUG
-    Debug::reset();
-    if (!defined('DEBUG')) {
-        define('DEBUG', true);
-    }
-    debug_init(null, $tempLogDir, true);
-
-    assertSame(true, Debug::isEnabled(), 'debug_init(null) deve respeitar a constante DEBUG=true');
-    assertSame('1', ini_get('display_errors'), 'display_errors deve ser 1 em modo debug');
-    assertSame(E_ALL, error_reporting(), 'error_reporting deve ser E_ALL em modo debug');
-    assertSame('0', ini_get('max_execution_time'), 'max_execution_time deve ser 0 quando unlimitedExecutionTime=true');
-
-    // 3. XSS escaping no modo HTML e detecção de arquivo:linha do chamador
-    ob_start();
-    Debug::debug(['payload' => '<script>alert("xss")</script>'], true, false, true);
-    $htmlOutput = (string) ob_get_clean();
-
-    assertTrue(!str_contains($htmlOutput, '<script>'), 'Saída HTML de debug() não deve conter tags <script> sem escape');
-    assertTrue(str_contains($htmlOutput, '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'), 'Saída HTML de debug() deve escapar caracteres especiais');
-    assertTrue(str_contains($htmlOutput, 'DebugTest.php:'), 'debug() deve reportar o arquivo chamador (DebugTest.php)');
-
-    // 4. Saída CLI via helper global debug() e debug_dump()
-    ob_start();
-    debug(['status' => 'ok'], true, false);
-    $cliOutput = (string) ob_get_clean();
-    assertTrue(str_contains($cliOutput, '[status] => ok'), 'Helper global debug() deve imprimir print_r');
-    assertTrue(str_contains($cliOutput, 'string(2) "ok"'), 'Helper global debug() deve incluir var_dump');
-    assertTrue(str_contains($cliOutput, 'DebugTest.php:'), 'Helper global debug() deve indicar o arquivo chamador, não functions.php');
-
-    ob_start();
-    debug_dump(['item' => 123]);
-    $dumpOutput = (string) ob_get_clean();
-    assertTrue(str_contains($dumpOutput, '[item] => 123'), 'debug_dump() deve exibir os dados');
-
-    // 5. getDebugInfo() em modo debug
-    $info = getDebugInfo();
-    foreach (['memory_usage', 'memory_peak_usage', 'execution_time', 'included_files', 'loaded_extensions', 'php_version', 'php_ini', 'error_reporting'] as $key) {
-        assertTrue(array_key_exists($key, $info), "getDebugInfo() deve conter a chave '{$key}'");
-    }
-    assertSame(PHP_VERSION, $info['php_version'], 'php_version deve corresponder a PHP_VERSION');
-
-    // 6. request_info() e mascaramento de dados sensíveis
-    $_SERVER['REQUEST_METHOD'] = 'POST';
-    $_SERVER['REQUEST_URI'] = '/api/login';
-    $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer super-secret-jwt';
-    $_SERVER['HTTP_X_CUSTOM'] = 'visible-value';
-    $_POST = ['username' => 'alice', 'password' => 'minha-senha-secreta'];
-    $_COOKIE = ['PHPSESSID' => 'sess123', 'theme' => 'dark'];
-    $_SESSION = ['user_id' => 7, 'api_token' => 'tok_xyz'];
-
-    $req = request_info();
-    assertSame('POST', $req['method'], 'request_info() deve capturar REQUEST_METHOD');
-    assertSame('/api/login', $req['uri'], 'request_info() deve capturar REQUEST_URI');
-    assertSame('alice', $req['post']['username'], 'Campos não sensíveis devem permanecer visíveis');
-    assertSame('[REDACTED]', $req['post']['password'], 'password em $_POST deve ser mascarado');
-    assertSame('[REDACTED]', $req['cookies']['PHPSESSID'], 'PHPSESSID em $_COOKIE deve ser mascarado');
-    assertSame('dark', $req['cookies']['theme'], 'Cookie não sensível deve permanecer visível');
-    assertSame('[REDACTED]', $req['session']['api_token'], 'api_token em $_SESSION deve ser mascarado');
-    assertSame('[REDACTED]', $req['headers']['Authorization'] ?? null, 'Header Authorization deve ser mascarado');
-    assertSame('visible-value', $req['headers']['X-Custom'] ?? null, 'Header não sensível deve permanecer visível');
-
-    // 7. debug_log(): padrão, append, overwrite, subdiretório e mascaramento
-    $defaultLog = debug_log(['user' => 'bob', 'secret_key' => 'shhh']);
-    assertTrue(is_file($defaultLog), 'debug_log() deve criar o arquivo de log padrão');
-    $defaultContent = (string) file_get_contents($defaultLog);
-    assertTrue(str_contains($defaultContent, '[user] => bob'), 'Log deve conter dados normais');
-    assertTrue(!str_contains($defaultContent, 'shhh'), 'Log não deve conter valor de chave sensível');
-    assertTrue(str_contains($defaultContent, '[secret_key] => [REDACTED]'), 'Log deve mascarar secret_key');
-
-    $subLog = debug_log('linha 1', 'sub/./app.log', true);
-    debug_log('linha 2', 'sub/app.log', true);
-    $subContent = (string) file_get_contents($subLog);
-    assertTrue(str_contains($subContent, 'linha 1') && str_contains($subContent, 'linha 2'), 'debug_log() com append=true deve acumular linhas');
-
-    debug_log('sobrescrito', 'sub/app.log', false);
-    $overwritten = (string) file_get_contents($subLog);
-    assertTrue(!str_contains($overwritten, 'linha 1') && str_contains($overwritten, 'sobrescrito'), 'debug_log() com append=false deve sobrescrever o arquivo');
-
-    // 8. debug_log(): proteção contra Path Traversal e caminhos fora da base
-    $traversalAttempts = [
-        '../escape.log',
-        'sub/../../escape.log',
-        "..\\escape.log",
-        "bad\0name.log",
-        sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'outside.log',
+    private const INI_DIRECTIVES = [
+        'display_errors',
+        'display_startup_errors',
+        'log_errors',
+        'html_errors',
+        'max_execution_time',
     ];
 
-    foreach ($traversalAttempts as $attempt) {
-        $blocked = false;
-        try {
-            debug_log('teste', $attempt);
-        } catch (InvalidArgumentException) {
-            $blocked = true;
+    /**
+     * @var array<string, string|false>
+     */
+    private array $originalIni = [];
+
+    private int $originalErrorReporting = 0;
+
+    protected function setUp(): void
+    {
+        foreach (self::INI_DIRECTIVES as $directive) {
+            $this->originalIni[$directive] = ini_get($directive);
         }
-        assertTrue($blocked, 'debug_log() deve bloquear caminho inseguro: ' . json_encode($attempt));
+
+        $this->originalErrorReporting = error_reporting();
+
+        Debug::reset();
+        Debug::setLogPath($this->createTemporaryDirectory());
     }
 
-    // 9. debug_exception()
-    $excLog = debug_exception(new RuntimeException('Erro simulado', 500), 'exceptions.log');
-    $excContent = (string) file_get_contents($excLog);
-    assertTrue(str_contains($excContent, 'RuntimeException'), 'debug_exception() deve registrar o nome da classe');
-    assertTrue(str_contains($excContent, 'Erro simulado'), 'debug_exception() deve registrar a mensagem');
-    assertTrue(str_contains($excContent, '[code] => 500'), 'debug_exception() deve registrar o código');
-} finally {
-    removeDirectory($tempLogDir);
-    Debug::reset();
-}
+    protected function tearDown(): void
+    {
+        Debug::reset();
 
-echo PHP_EOL . "Resumo: {$passed} passaram, {$failed} falharam." . PHP_EOL;
-exit($failed > 0 ? 1 : 0);
+        foreach ($this->originalIni as $directive => $value) {
+            if ($value !== false) {
+                ini_set($directive, $value);
+            }
+        }
+
+        error_reporting($this->originalErrorReporting);
+        $this->removeTemporaryDirectory();
+    }
+
+    public function testIniciaDesativadoPorSeguranca(): void
+    {
+        $this->assertFalse(Debug::isEnabled());
+    }
+
+    public function testModoProducaoOcultaErrosMasContinuaRegistrando(): void
+    {
+        Debug::init(false);
+
+        $this->assertFalse(Debug::isEnabled());
+        $this->assertSame('0', ini_get('display_errors'));
+        $this->assertSame('0', ini_get('display_startup_errors'));
+        $this->assertSame('1', ini_get('log_errors'));
+        $this->assertSame(E_ALL & ~E_DEPRECATED, error_reporting());
+    }
+
+    public function testModoDesenvolvimentoExibeTodosOsErros(): void
+    {
+        Debug::init(true, unlimitedExecutionTime: true);
+
+        $this->assertTrue(Debug::isEnabled());
+        $this->assertSame('1', ini_get('display_errors'));
+        $this->assertSame('1', ini_get('display_startup_errors'));
+        $this->assertSame('1', ini_get('log_errors'));
+        $this->assertSame(E_ALL, error_reporting());
+        $this->assertSame('0', ini_get('max_execution_time'));
+    }
+
+    public function testNaoUsaHtmlNosErrosDoPhpEmCli(): void
+    {
+        Debug::init(true);
+
+        $this->assertSame('0', ini_get('html_errors'));
+    }
+
+    public function testNaoAlteraOTempoMaximoSemOptIn(): void
+    {
+        ini_set('max_execution_time', '45');
+
+        Debug::init(true);
+
+        $this->assertSame('45', ini_get('max_execution_time'));
+    }
+
+    /**
+     * @return iterable<string, array{string, string}>
+     */
+    public static function debugConstants(): iterable
+    {
+        yield 'sem constante' => ['none:', 'desligado'];
+        yield 'true booleano' => ['bool:true', 'ligado'];
+        yield 'false booleano' => ['bool:false', 'desligado'];
+        yield 'string "true"' => ['string:true', 'ligado'];
+        yield 'string "1"' => ['string:1', 'ligado'];
+        yield 'string "false" não pode ligar' => ['string:false', 'desligado'];
+        yield 'string "0"' => ['string:0', 'desligado'];
+        yield 'string "off"' => ['string:off', 'desligado'];
+        yield 'string vazia' => ['string:', 'desligado'];
+        yield 'texto inválido' => ['string:talvez', 'desligado'];
+        yield 'inteiro 1' => ['int:1', 'ligado'];
+        yield 'inteiro 0' => ['int:0', 'desligado'];
+    }
+
+    #[DataProvider('debugConstants')]
+    public function testLeAConstanteGlobalDebugComSeguranca(string $argument, string $expected): void
+    {
+        $result = $this->runFixture('debug_constant.php', $argument);
+
+        $this->assertSame($expected, $result['output']);
+        $this->assertSame(0, $result['status']);
+    }
+
+    public function testParametroExplicitoTemPrioridadeSobreAConstante(): void
+    {
+        $this->assertSame('desligado', $this->runFixture('debug_constant.php', 'bool:true', 'false')['output']);
+        $this->assertSame('ligado', $this->runFixture('debug_constant.php', 'bool:false', 'true')['output']);
+    }
+
+    public function testNaoProduzSaidaForaDoModoDebug(): void
+    {
+        Debug::init(false);
+
+        ob_start();
+        Debug::dump('oculto');
+        Debug::debug('oculto', exit: false);
+        $output = (string) ob_get_clean();
+
+        $this->assertSame('', $output);
+        $this->assertSame([], Debug::info());
+        $this->assertSame([], Debug::request());
+    }
+
+    public function testDumpExibeSemEncerrarAExecucao(): void
+    {
+        Debug::init(true);
+
+        ob_start();
+        Debug::dump(['item' => 123]);
+        $output = (string) ob_get_clean();
+
+        $this->assertStringContainsString('[item] => 123', $output);
+        $this->assertStringNotContainsString('[debug]', $output);
+    }
+
+    public function testDebugInformaOArquivoEALinhaDeQuemChamou(): void
+    {
+        Debug::init(true);
+
+        ob_start();
+        Debug::debug(['status' => 'ok'], true, false);
+        $output = (string) ob_get_clean();
+
+        $this->assertStringContainsString('[status] => ok', $output);
+        $this->assertStringContainsString('string(2) "ok"', $output);
+        $this->assertMatchesRegularExpression('/\[debug\] .*DebugTest\.php:\d+/', $output);
+    }
+
+    public function testDebugEscapaHtmlParaEvitarXss(): void
+    {
+        Debug::init(true);
+
+        ob_start();
+        Debug::debug(['payload' => '<script>alert("xss")</script>'], false, false, asHtml: true);
+        $output = (string) ob_get_clean();
+
+        $this->assertStringNotContainsString('<script>', $output);
+        $this->assertStringContainsString('&lt;script&gt;', $output);
+        $this->assertStringContainsString('DebugTest.php:', $output);
+    }
+
+    public function testDebugEncerraAExecucaoComStatusUm(): void
+    {
+        $result = $this->runFixture('debug_and_exit.php');
+
+        $this->assertSame(1, $result['status']);
+        $this->assertStringContainsString('[chave] => valor', $result['output']);
+        $this->assertStringContainsString('debug_and_exit.php:', $result['output']);
+        $this->assertStringNotContainsString('NAO DEVE APARECER', $result['output']);
+    }
+
+    public function testLogFuncionaMesmoForaDoModoDebug(): void
+    {
+        Debug::init(false);
+
+        $path = Debug::log(['evento' => 'checkout', 'password' => 'segredo']);
+
+        $this->assertFileExists($path);
+        // realpath() nos dois lados: no Windows o diretório temporário pode usar nomes curtos (ex.: RUNNER~1).
+        $this->assertSame(realpath(Debug::getLogPath()), realpath(dirname($path)));
+        $this->assertStringContainsString('"evento":"checkout"', (string) file_get_contents($path));
+        $this->assertStringNotContainsString('segredo', (string) file_get_contents($path));
+    }
+
+    public function testLogGravaEmArquivoRelativoEBloqueiaPathTraversal(): void
+    {
+        $path = Debug::log('ok', 'workers/fila.log');
+
+        $this->assertStringEndsWith('fila.log', $path);
+
+        $this->expectException(InvalidArgumentException::class);
+
+        Debug::log('x', '../fora.log');
+    }
+
+    public function testRegistraExcecoes(): void
+    {
+        $path = Debug::exception(new RuntimeException('Falha na integração', 502), 'excecoes.log');
+
+        $content = (string) file_get_contents($path);
+        $this->assertStringContainsString('"exception":"RuntimeException"', $content);
+        $this->assertStringContainsString('"code":502', $content);
+        $this->assertStringContainsString('Falha na integração', $content);
+    }
+
+    public function testUsaDiretorioTemporarioQuandoNaoConfigurado(): void
+    {
+        Debug::reset();
+
+        $this->assertSame(sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'debug-toolkit', Debug::getLogPath());
+        $this->assertStringNotContainsString('vendor', Debug::getLogPath());
+    }
+
+    public function testInitAceitaODiretorioDeLogs(): void
+    {
+        $directory = $this->createTemporaryDirectory();
+
+        Debug::init(false, $directory);
+
+        $this->assertSame($directory, Debug::getLogPath());
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function invalidLogPaths(): iterable
+    {
+        yield 'vazio' => [''];
+        yield 'somente espaços' => ['   '];
+        yield 'byte nulo' => ["logs\0"];
+    }
+
+    #[DataProvider('invalidLogPaths')]
+    public function testRejeitaDiretorioDeLogInvalido(string $path): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+
+        Debug::setLogPath($path);
+    }
+
+    public function testInfoEPedidoRetornamDadosNoModoDebug(): void
+    {
+        Debug::init(true);
+        $_SERVER['REQUEST_METHOD'] = 'POST';
+        $_POST = ['password' => 'segredo', 'nome' => 'alice'];
+
+        $info = Debug::info();
+        $request = Debug::request();
+
+        $this->assertSame(PHP_VERSION, $info['php_version']);
+        $this->assertSame('POST', $request['method']);
+        $this->assertIsArray($request['post']);
+        $this->assertSame(Sanitizer::MASK, $request['post']['password']);
+        $this->assertSame('alice', $request['post']['nome']);
+    }
+
+    public function testSanitizeMascaraChavesPadrao(): void
+    {
+        $this->assertSame(
+            ['senha' => Sanitizer::MASK, 'nome' => 'alice'],
+            Debug::sanitize(['senha' => '123', 'nome' => 'alice']),
+        );
+    }
+
+    public function testSetSensitiveKeysSubstituiAListaPadrao(): void
+    {
+        Debug::setSensitiveKeys(['chave_interna']);
+
+        $this->assertSame(
+            ['chave_interna' => Sanitizer::MASK, 'password' => '123'],
+            Debug::sanitize(['chave_interna' => 'x', 'password' => '123']),
+        );
+    }
+
+    public function testAddSensitiveKeysEstendeAListaPadrao(): void
+    {
+        Debug::addSensitiveKeys(['chave_interna']);
+
+        $this->assertSame(
+            ['chave_interna' => Sanitizer::MASK, 'password' => Sanitizer::MASK],
+            Debug::sanitize(['chave_interna' => 'x', 'password' => '123']),
+        );
+    }
+
+    public function testResetRestauraOEstadoPadrao(): void
+    {
+        Debug::init(true);
+        Debug::setSensitiveKeys(['x']);
+
+        Debug::reset();
+
+        $this->assertFalse(Debug::isEnabled());
+        $this->assertSame(['password' => Sanitizer::MASK], Debug::sanitize(['password' => '1']));
+        $this->assertSame(['x' => '1'], Debug::sanitize(['x' => '1']));
+    }
+
+    public function testMeasureRetornaOResultadoEExibeTempoEMemoria(): void
+    {
+        Debug::init(true);
+
+        ob_start();
+        $result = Debug::measure(static fn (): int => array_sum(range(1, 1000)), 'soma');
+        $output = (string) ob_get_clean();
+
+        $this->assertSame(500500, $result);
+        // Formato pt-BR em toda a linha: vírgula decimal e ponto de milhar.
+        $this->assertMatchesRegularExpression('/soma: [\d.]+,\d{2} ms \| memória: [+-][\d.,]+ \w+ \| pico: [\d.,]+ \w+/', $output);
+        $this->assertStringContainsString('DebugTest.php:', $output);
+    }
+
+    public function testMeasureApenasExecutaForaDoModoDebug(): void
+    {
+        ob_start();
+        $result = Debug::measure(static fn (): string => 'pronto');
+        $output = (string) ob_get_clean();
+
+        $this->assertSame('pronto', $result);
+        $this->assertSame('', $output);
+    }
+
+    public function testMeasurePreservaExcecoesEAindaExibeAMedicao(): void
+    {
+        Debug::init(true);
+
+        $caught = null;
+
+        ob_start();
+
+        try {
+            Debug::measure(static function (): never {
+                throw new LogicException('falhou');
+            }, 'com erro');
+        } catch (LogicException $exception) {
+            $caught = $exception;
+        }
+
+        $output = (string) ob_get_clean();
+
+        $this->assertInstanceOf(LogicException::class, $caught);
+        $this->assertSame('falhou', $caught->getMessage());
+        $this->assertStringContainsString('com erro:', $output);
+    }
+}

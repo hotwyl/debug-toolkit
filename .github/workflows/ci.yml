@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  testes:
+    name: PHP ${{ matrix.php }} em ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        php: ['8.3', '8.4', '8.5']
+
+    steps:
+      - name: Baixar o código
+        uses: actions/checkout@v7
+
+      - name: Instalar o PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: composer:v2
+
+      - name: Validar o composer.json
+        run: composer validate --strict
+
+      - name: Instalar as dependências
+        run: composer install --prefer-dist --no-progress --no-interaction
+
+      - name: Auditar vulnerabilidades conhecidas
+        run: composer audit
+
+      - name: Verificar o estilo de código
+        if: matrix.os == 'ubuntu-latest' && matrix.php == '8.3'
+        run: composer cs
+
+      - name: Executar a análise estática
+        run: composer analyse
+
+      - name: Executar os testes
+        run: composer test

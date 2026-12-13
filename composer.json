@@ -1,6 +1,6 @@
 {
     "name": "hotwyl/debug-toolkit",
-    "description": "Componente PHP para debugging, logs e monitoramento de aplicações.",
+    "description": "Componente PHP para depuração, logs seguros e monitoramento de aplicações, sem dependências externas.",
     "type": "library",
     "keywords": [
         "php",
@@ -9,27 +9,66 @@
         "logger",
         "log",
         "toolkit",
-        "development"
+        "development",
+        "sanitizer"
     ],
     "license": "MIT",
+    "homepage": "https://github.com/hotwyl/debug-toolkit",
     "authors": [
         {
-            "name": "hotwyl"
+            "name": "William Camargo",
+            "email": "wyl.hotwill@hotmail.com",
+            "homepage": "https://github.com/hotwyl",
+            "role": "Desenvolvedor"
         }
     ],
+    "support": {
+        "issues": "https://github.com/hotwyl/debug-toolkit/issues",
+        "source": "https://github.com/hotwyl/debug-toolkit"
+    },
     "require": {
-        "php": "^8.1"
+        "php": "^8.3"
+    },
+    "require-dev": {
+        "friendsofphp/php-cs-fixer": "^3.64",
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^12.0"
     },
     "autoload": {
         "psr-4": {
-            "hotwyl\\DebugToolkit\\": "src/"
+            "Hotwyl\\DebugToolkit\\": "src/"
         },
         "files": [
             "src/functions.php"
         ]
     },
+    "autoload-dev": {
+        "psr-4": {
+            "Hotwyl\\DebugToolkit\\Tests\\": "tests/"
+        }
+    },
     "scripts": {
-        "test": "php tests/DebugTest.php"
+        "test": "phpunit",
+        "analyse": "phpstan analyse --memory-limit=512M",
+        "cs": "php-cs-fixer fix --dry-run --diff --allow-risky=yes",
+        "cs:fix": "php-cs-fixer fix --allow-risky=yes",
+        "check": [
+            "@cs",
+            "@analyse",
+            "@test"
+        ]
+    },
+    "scripts-descriptions": {
+        "test": "Executa a suíte de testes (PHPUnit).",
+        "analyse": "Executa a análise estática (PHPStan).",
+        "cs": "Verifica o estilo de código sem alterar arquivos.",
+        "cs:fix": "Corrige o estilo de código automaticamente.",
+        "check": "Executa estilo, análise estática e testes."
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true,
+        "preferred-install": "dist"
     },
     "minimum-stability": "stable",
     "prefer-stable": true
